@@ -10,6 +10,12 @@ import {
   Users,
   ArrowUpRight,
   ArrowDownRight,
+  AlertTriangle,
+  CheckCircle2,
+  HelpCircle,
+  ChevronDown,
+  ChevronUp,
+  RotateCw,
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -26,6 +32,8 @@ import {
   Cell,
 } from "recharts";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import type { TRPCClientErrorLike } from "@trpc/client";
+import type { AppRouter } from "../../../../server/routers";
 import { Link } from "wouter";
 import { toast } from "sonner";
 
@@ -187,6 +195,7 @@ export default function Overview() {
   const meetings = (meetingsQuery.data as Array<any>) || [];
   const [openActionItems, setOpenActionItems] = useState<OpenActionItemRow[]>([]);
   const [openItemsLoading, setOpenItemsLoading] = useState(false);
+  const [showAllOverviewTriggers, setShowAllOverviewTriggers] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -356,6 +365,32 @@ export default function Overview() {
 
   const periodLabel = latestPeriod ? `${MONTHS[latestPeriod.month - 1]} ${latestPeriod.year}` : `${MONTHS[now.getMonth()]} ${year}`;
 
+  const overviewTriggerMonitorQuery = trpc.coaching.triggerMonitorByPeriod.useQuery(
+    {
+      tenantSlug: tslug ?? undefined,
+      periodYear: latestPeriod?.year ?? 2000,
+      periodMonth: latestPeriod?.month ?? 1,
+    },
+    {
+      enabled: !!tslug && !!latestPeriod,
+      staleTime: 30_000,
+      retry: 1,
+    },
+  );
+
+  const overviewTriggerSummary = overviewTriggerMonitorQuery.data?.summary ?? {
+    total: 17,
+    triggered: 0,
+    clear: 0,
+    unknown: 17,
+  };
+
+  const overviewTriggerItems = (overviewTriggerMonitorQuery.data?.items as Array<any> | undefined) ?? [];
+  const overviewTriggeredItems = overviewTriggerItems.filter((item) => String(item?.status || "unknown") === "triggered");
+  const overviewVisibleTriggerItems = showAllOverviewTriggers
+    ? overviewTriggerItems
+    : overviewTriggerItems.slice(0, Math.min(6, overviewTriggerItems.length || 6));
+
   const revVariancePct = latestBudgetRevenue > 0 ? (latestRevenue / latestBudgetRevenue) * 100 - 100 : 0;
   const cogsVariancePct = latestCogsBudget > 0 ? (latestCogs / latestCogsBudget) * 100 - 100 : 0;
   const expVariancePct = latestBudgetExpenses > 0 ? (latestExpenses / latestBudgetExpenses) * 100 - 100 : 0;
@@ -366,6 +401,10 @@ export default function Overview() {
   const openPriorities = priorities.filter((p) => !p.completed);
   const displayedOpenPriorities = openPriorities.slice(0, OPEN_ITEMS_DISPLAY_LIMIT);
   const displayedOpenActionItems = openActionItems.slice(0, OPEN_ITEMS_DISPLAY_LIMIT);
+
+  useEffect(() => {
+    setShowAllOverviewTriggers(false);
+  }, [tslug, latestPeriod?.year, latestPeriod?.month]);
 
   return (
     <div className="p-6 space-y-5">
@@ -430,7 +469,133 @@ export default function Overview() {
         />
       </div>
 
-      <div className="grid grid-cols-2 gap-4">
+      <section className="bg-card border border-border rounded-xl p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">CFO Trigger Monitor</h2>
+            <p className="text-xs text-foreground/70 mt-1">
+              {latestPeriod
+                ? `Reporting period: ${periodLabel}`
+                : "No financial reporting period available."}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void overviewTriggerMonitorQuery.refetch()}
+            disabled={!latestPeriod || !tslug || overviewTriggerMonitorQuery.isFetching}
+            className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border border-border text-foreground/80 hover:bg-muted disabled:opacity-50 disabled:cursor-not-allowed"
+            aria-label="Retry loading trigger monitor"
+          >
+            <RotateCw size={12} className={overviewTriggerMonitorQuery.isFetching ? "animate-spin" : ""} />
+            Retry
+          </button>
+        </div>
+
+        {!tslug ? (
+          <div className="mt-4 rounded-lg border border-border bg-muted/30 p-4 text-sm text-muted-foreground">
+            Select a client via “Viewing as client” to view CFO trigger results.
+          </div>
+        ) : !latestPeriod ? (
+          <div className="mt-4 rounded-lg border border-border bg-muted/30 p-4 text-sm text-muted-foreground">
+            No financial reporting period available yet.
+          </div>
+        ) : overviewTriggerMonitorQuery.isLoading ? (
+          <div className="mt-4 space-y-3 animate-pulse">
+            <div className="h-4 w-52 bg-muted rounded" />
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="h-12 bg-muted rounded" />
+              <div className="h-12 bg-muted rounded" />
+              <div className="h-12 bg-muted rounded" />
+              <div className="h-12 bg-muted rounded" />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              <div className="h-16 bg-muted rounded" />
+              <div className="h-16 bg-muted rounded" />
+              <div className="h-16 bg-muted rounded" />
+            </div>
+          </div>
+        ) : overviewTriggerMonitorQuery.isError ? (
+          <div className="mt-4 rounded-lg border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-700 dark:text-red-300">
+            <p>Unable to load trigger results for {periodLabel}.</p>
+            <p className="text-xs mt-1 text-red-700/80 dark:text-red-300/80">
+              {(overviewTriggerMonitorQuery.error as TRPCClientErrorLike<AppRouter> | null)?.message || "Please retry."}
+            </p>
+          </div>
+        ) : !overviewTriggerMonitorQuery.data?.selectedSnapshot ? (
+          <div className="mt-4 rounded-lg border border-border bg-muted/30 p-4 text-sm text-muted-foreground">
+            Trigger results are not yet available for {periodLabel}.
+          </div>
+        ) : (
+          <>
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 rounded-full border border-border px-2.5 py-1 text-[11px] font-medium text-foreground/80">
+                Total: {overviewTriggerSummary.total}
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full border border-red-500/35 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-700 dark:text-red-200">
+                <AlertTriangle size={12} aria-hidden />
+                Triggered: {overviewTriggerSummary.triggered}
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-600/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-200">
+                <CheckCircle2 size={12} aria-hidden />
+                Clear: {overviewTriggerSummary.clear}
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/35 px-2.5 py-1 text-[11px] font-medium text-foreground/80">
+                <HelpCircle size={12} aria-hidden />
+                Unknown: {overviewTriggerSummary.unknown}
+              </span>
+            </div>
+
+            {overviewTriggeredItems.length > 0 ? (
+              <div className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-800 dark:text-red-200">
+                <span className="font-medium">Currently triggered:</span>{" "}
+                {overviewTriggeredItems.map((item) => String(item.label || item.trigger_key)).join(" · ")}
+              </div>
+            ) : (
+              <div className="mt-3 rounded-lg border border-emerald-600/25 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-800 dark:text-emerald-200">
+                No triggers are currently flagged for {periodLabel}.
+              </div>
+            )}
+
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {overviewVisibleTriggerItems.map((item) => {
+                const status = String(item?.status || "unknown");
+                const isTriggered = status === "triggered";
+                const isClear = status === "clear";
+                const statusLabel = isTriggered ? "Triggered" : isClear ? "Clear" : "Unknown";
+
+                return (
+                  <div
+                    key={String(item.trigger_key)}
+                    className={`rounded-lg border p-3 ${isTriggered
+                      ? "border-red-400/45 bg-red-500/10"
+                      : isClear
+                        ? "border-emerald-600/25 bg-emerald-500/10"
+                        : "border-border bg-muted/30"}`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-xs font-semibold text-foreground leading-snug">{String(item.label || item.trigger_key)}</p>
+                      <span className="text-[10px] uppercase tracking-wide font-medium text-foreground/80">{statusLabel}</span>
+                    </div>
+                    <p className="text-xs text-foreground/75 mt-2 leading-relaxed">{String(item.display_value || "Not enough data")}</p>
+                  </div>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowAllOverviewTriggers((prev) => !prev)}
+              className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-primary hover:text-primary/90"
+              aria-expanded={showAllOverviewTriggers}
+            >
+              {showAllOverviewTriggers ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              {showAllOverviewTriggers ? "Show fewer triggers" : "View all triggers"}
+            </button>
+          </>
+        )}
+      </section>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="bg-card border border-border rounded-xl p-5">
           <h2 className="text-sm font-semibold text-foreground mb-4">
             Top Income Sources <span className="text-xs font-normal text-foreground/70">({periodLabel})</span>

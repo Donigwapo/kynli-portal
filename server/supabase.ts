@@ -715,6 +715,8 @@ async function createPortalInviteRecord(params: {
     tenant_slug: params.tenantSlug,
     supabase_link: params.supabaseLink,
     invite_type: params.inviteType,
+    service_type: null,
+    intended_portal_user_id: null,
     status: "pending",
     expires_at: expiresAt,
     created_by: params.createdBy ?? null,
@@ -4962,6 +4964,9 @@ export async function revokePendingInvitesForEmailAndTenant(email: string, tenan
     .update({ status: "revoked", revoked_at: nowIso, updated_at: nowIso })
     .eq("email", normalizedEmail)
     .eq("tenant_slug", safeSlug)
+    .eq("invite_type", "client")
+    .is("service_type", null)
+    .is("intended_portal_user_id", null)
     .eq("status", "pending")
     .is("revoked_at", null);
 
@@ -4972,6 +4977,9 @@ export async function revokePendingInvitesForEmailAndTenant(email: string, tenan
       .update({ status: "revoked", revoked_at: nowIso })
       .eq("email", normalizedEmail)
       .eq("tenant_slug", safeSlug)
+      .eq("invite_type", "client")
+      .is("service_type", null)
+      .is("intended_portal_user_id", null)
       .eq("status", "pending")
       .is("revoked_at", null);
 
@@ -5895,6 +5903,7 @@ export type PortalInviteRow = {
   status: string;
   expires_at: string | null;
   revoked_at: string | null;
+  supabase_link?: string | null;
   used_at?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
@@ -6242,6 +6251,9 @@ export async function markInviteAcceptedByToken(inviteToken: string): Promise<vo
     .from("portal_invites")
     .update({ status: "used", used_at: nowIso, accepted_at: nowIso, updated_at: nowIso })
     .eq("invite_token", token)
+    .eq("invite_type", "client")
+    .is("service_type", null)
+    .is("intended_portal_user_id", null)
     .eq("status", "pending")
     .is("revoked_at", null);
 
@@ -6255,6 +6267,9 @@ export async function markInviteAcceptedByToken(inviteToken: string): Promise<vo
       .from("portal_invites")
       .update({ status: "used", updated_at: nowIso })
       .eq("invite_token", token)
+      .eq("invite_type", "client")
+      .is("service_type", null)
+      .is("intended_portal_user_id", null)
       .eq("status", "pending")
       .is("revoked_at", null);
 
@@ -6283,7 +6298,7 @@ export async function acceptInviteForPortalUserAtomic(input: {
   const inviteToken = String(input.inviteToken || "").trim();
   const userEmail = String(input.userEmail || "").trim().toLowerCase();
 
-  if (!inviteToken || !userEmail || !Number.isFinite(input.portalUserId)) {
+  if (!inviteToken || !userEmail || !isSafeIntegerId(input.portalUserId)) {
     return { applied: false, tenantSlug: null, reason: "invalid_input" };
   }
 
@@ -6373,6 +6388,9 @@ export async function revokeInviteByToken(inviteToken: string): Promise<void> {
     .from("portal_invites")
     .update({ status: "revoked", revoked_at: nowIso, updated_at: nowIso })
     .eq("invite_token", token)
+    .eq("invite_type", "client")
+    .is("service_type", null)
+    .is("intended_portal_user_id", null)
     .eq("status", "pending")
     .is("revoked_at", null);
 
@@ -6381,10 +6399,1278 @@ export async function revokeInviteByToken(inviteToken: string): Promise<void> {
       .from("portal_invites")
       .update({ status: "revoked", revoked_at: nowIso })
       .eq("invite_token", token)
+      .eq("invite_type", "client")
+      .is("service_type", null)
+      .is("intended_portal_user_id", null)
       .eq("status", "pending")
       .is("revoked_at", null);
     if (fallback.error) {
       throw new Error(`revokeInviteByToken: ${fallback.error.message}`);
     }
   }
+}
+
+// ─── Service-aware invitation v2 adapter layer (inactive wiring) ─────────────
+
+export type ClientServiceType = "monthly" | "tax";
+export type ClientServiceAccessStatus = "pending_setup" | "granted" | "revoked";
+export type ServiceAuthorizationExpectedStatus = "missing" | ClientServiceAccessStatus;
+export type TenantServiceAssignmentStatus = "active" | "inactive" | "churned";
+export type ServiceScopeRevision = string; // decimal BIGINT string
+export type DeliveryFailureClassification = "definitive_failure" | "uncertain_delivery";
+
+export type ScopedServiceOperationBlockReason = "service_aware_invitation_orchestration_disabled";
+
+export type ServiceInviteRetryClassification =
+  | "token_retry_pending"
+  | "token_retry_expired"
+  | "token_retry_historical"
+  | "token_conflict"
+  | "stale_scope_revision"
+  | "service_invites_not_activated";
+
+export type AuthorizeClientServiceAccessAdminV2Result = {
+  applied: boolean;
+  scopeRevision: ServiceScopeRevision | null;
+  accessStatus: ClientServiceAccessStatus | null;
+  invalidatedInviteCount: number;
+  reason: string | null;
+};
+
+export type IssueClientServiceInviteAdminV2Result = {
+  applied: boolean;
+  inviteId: string | null;
+  inviteToken: string | null;
+  tenantSlug: string | null;
+  serviceType: ClientServiceType | null;
+  scopeRevision: ServiceScopeRevision | null;
+  replacedCount: number;
+  actionablePending: boolean;
+  reason: string | null;
+};
+
+export type AcceptPortalInviteServiceAtomicV2Result = {
+  applied: boolean;
+  inviteId: string | null;
+  tenantSlug: string | null;
+  serviceType: ClientServiceType | null;
+  scopeRevision: ServiceScopeRevision | null;
+  membershipApplied: boolean;
+  accessApplied: boolean;
+  inviteUsed: boolean;
+  reason: string | null;
+  currentAccessStatus: ClientServiceAccessStatus | null;
+};
+
+export type RevokeClientServiceInviteAdminV2Result = {
+  applied: boolean;
+  inviteId: string | null;
+  tenantSlug: string | null;
+  serviceType: ClientServiceType | null;
+  scopeRevision: ServiceScopeRevision | null;
+  reason: string | null;
+};
+
+export type CompensateClientServiceInviteDeliveryFailureV2Result = {
+  applied: boolean;
+  inviteId: string | null;
+  protectedNewerInvite: boolean;
+  scopeRevision: ServiceScopeRevision | null;
+  reason: string | null;
+};
+
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function isSafeIntegerId(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && Number.isSafeInteger(value) && value > 0;
+}
+
+function throwRpcTransportError(fnName: string, error: unknown): never {
+  const code = String((error as { code?: unknown } | null)?.code ?? "").trim();
+  const details = String((error as { details?: unknown } | null)?.details ?? "").trim();
+  const hint = String((error as { hint?: unknown } | null)?.hint ?? "").trim();
+
+  const suffixParts = [
+    code ? `code=${code}` : "",
+    details ? "details=present" : "",
+    hint ? "hint=present" : "",
+  ].filter(Boolean);
+
+  const suffix = suffixParts.length ? ` (${suffixParts.join(", ")})` : "";
+  throw new Error(`${fnName}.rpc_failed${suffix}`);
+}
+
+function throwQueryTransportError(fnName: string, error: unknown): never {
+  const code = String((error as { code?: unknown } | null)?.code ?? "").trim();
+  const details = String((error as { details?: unknown } | null)?.details ?? "").trim();
+  const hint = String((error as { hint?: unknown } | null)?.hint ?? "").trim();
+
+  const suffixParts = [
+    code ? `code=${code}` : "",
+    details ? "details=present" : "",
+    hint ? "hint=present" : "",
+  ].filter(Boolean);
+
+  const suffix = suffixParts.length ? ` (${suffixParts.join(", ")})` : "";
+  throw new Error(`${fnName}.query_failed${suffix}`);
+}
+
+function toRpcRow(data: unknown, fnName: string): Record<string, unknown> {
+  const row = Array.isArray(data) ? data[0] : data;
+  if (Array.isArray(data) && data.length !== 1) {
+    throw new Error(`${fnName}: expected single-row TABLE result, got ${data.length}`);
+  }
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    throw new Error(`${fnName}: malformed RPC response row`);
+  }
+  return row as Record<string, unknown>;
+}
+
+function readBooleanField(row: Record<string, unknown>, key: string, fnName: string): boolean {
+  const value = row[key];
+  if (typeof value !== "boolean") {
+    throw new Error(`${fnName}: malformed boolean field ${key}`);
+  }
+  return value;
+}
+
+function readNullableTextField(row: Record<string, unknown>, key: string, fnName: string): string | null {
+  const value = row[key];
+  if (value == null) return null;
+  if (typeof value !== "string") {
+    throw new Error(`${fnName}: malformed text field ${key}`);
+  }
+  return value;
+}
+
+function readNonNegativeIntegerField(row: Record<string, unknown>, key: string, fnName: string): number {
+  const value = row[key];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || !Number.isSafeInteger(value)) {
+    throw new Error(`${fnName}: malformed integer field ${key}`);
+  }
+  return value;
+}
+
+function readSafeBigintAsNumber(value: unknown, fieldName: string, context: string): number {
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || !Number.isSafeInteger(value)) {
+      throw new Error(`${context}: ${fieldName} is not a safe integer`);
+    }
+    return value;
+  }
+
+  let parsed: bigint;
+  if (typeof value === "bigint") {
+    parsed = value;
+  } else if (typeof value === "string") {
+    const text = value.trim();
+    if (!/^-?\d+$/.test(text)) {
+      throw new Error(`${context}: malformed bigint field ${fieldName}`);
+    }
+    parsed = BigInt(text);
+  } else {
+    throw new Error(`${context}: malformed bigint field ${fieldName}`);
+  }
+
+  if (parsed > MAX_SAFE_INTEGER_BIGINT || parsed < -MAX_SAFE_INTEGER_BIGINT) {
+    throw new Error(`${context}: ${fieldName} exceeds JavaScript safe integer range`);
+  }
+
+  return Number(parsed);
+}
+
+function normalizeScopeRevisionInput(value: ServiceScopeRevision | number | bigint | null | undefined, fieldName: string): string | null {
+  if (value == null) return null;
+
+  let parsed: bigint;
+  if (typeof value === "bigint") {
+    parsed = value;
+  } else if (typeof value === "number") {
+    if (!Number.isInteger(value) || !Number.isSafeInteger(value)) {
+      throw new Error(`${fieldName}: expected safe integer revision`);
+    }
+    parsed = BigInt(value);
+  } else {
+    const text = String(value).trim();
+    if (!/^\d+$/.test(text)) {
+      throw new Error(`${fieldName}: expected positive integer revision`);
+    }
+    parsed = BigInt(text);
+  }
+
+  if (parsed < BigInt(1)) {
+    throw new Error(`${fieldName}: expected revision >= 1`);
+  }
+
+  return parsed.toString();
+}
+
+function readNullableScopeRevision(row: Record<string, unknown>, key: string, fnName: string): ServiceScopeRevision | null {
+  const value = row[key];
+  if (value == null) return null;
+
+  let parsed: bigint;
+  if (typeof value === "bigint") {
+    parsed = value;
+  } else if (typeof value === "number") {
+    if (!Number.isInteger(value) || !Number.isSafeInteger(value)) {
+      throw new Error(`${fnName}: malformed bigint field ${key}`);
+    }
+    parsed = BigInt(value);
+  } else if (typeof value === "string") {
+    const text = value.trim();
+    if (!/^-?\d+$/.test(text)) {
+      throw new Error(`${fnName}: malformed bigint field ${key}`);
+    }
+    parsed = BigInt(text);
+  } else {
+    throw new Error(`${fnName}: malformed bigint field ${key}`);
+  }
+
+  return parsed.toString();
+}
+
+function isClientServiceType(value: unknown): value is ClientServiceType {
+  return value === "monthly" || value === "tax";
+}
+
+function isClientServiceAccessStatus(value: unknown): value is ClientServiceAccessStatus {
+  return value === "pending_setup" || value === "granted" || value === "revoked";
+}
+
+function readNullableServiceTypeField(row: Record<string, unknown>, key: string, fnName: string): ClientServiceType | null {
+  const value = row[key];
+  if (value == null) return null;
+  if (!isClientServiceType(value)) {
+    throw new Error(`${fnName}: malformed service type field ${key}`);
+  }
+  return value;
+}
+
+function readNullableAccessStatusField(row: Record<string, unknown>, key: string, fnName: string): ClientServiceAccessStatus | null {
+  const value = row[key];
+  if (value == null) return null;
+  if (!isClientServiceAccessStatus(value)) {
+    throw new Error(`${fnName}: malformed access status field ${key}`);
+  }
+  return value;
+}
+
+function assertAppliedReasonConsistency(applied: boolean, reason: string | null, fnName: string): void {
+  if (applied && reason != null) {
+    throw new Error(`${fnName}: contradictory RPC response (applied=true with refusal reason)`);
+  }
+  if (!applied && reason == null) {
+    throw new Error(`${fnName}: contradictory RPC response (applied=false without refusal reason)`);
+  }
+}
+
+export function classifyServiceInviteIssueReason(reason: string | null): ServiceInviteRetryClassification | null {
+  if (!reason) return null;
+  if (
+    reason === "token_retry_pending" ||
+    reason === "token_retry_expired" ||
+    reason === "token_retry_historical" ||
+    reason === "token_conflict" ||
+    reason === "stale_scope_revision" ||
+    reason === "service_invites_not_activated"
+  ) {
+    return reason;
+  }
+  return null;
+}
+
+export async function authorizeClientServiceAccessAdminV2(input: {
+  actorPortalUserId: number;
+  actorSupabaseUid: string;
+  recipientPortalUserId: number;
+  tenantSlug: string;
+  serviceType: ClientServiceType;
+  expectedAccessStatus: ServiceAuthorizationExpectedStatus;
+  expectedScopeRevision: ServiceScopeRevision | number | bigint | null;
+}): Promise<AuthorizeClientServiceAccessAdminV2Result> {
+  const fnName = "authorizeClientServiceAccessAdminV2";
+  const tenantSlug = sanitizeTenantSlug(input.tenantSlug);
+  const actorSupabaseUid = String(input.actorSupabaseUid || "").trim();
+
+  if (!isSafeIntegerId(input.actorPortalUserId) || !isSafeIntegerId(input.recipientPortalUserId) || !tenantSlug || !actorSupabaseUid) {
+    return { applied: false, scopeRevision: null, accessStatus: null, invalidatedInviteCount: 0, reason: "invalid_input" };
+  }
+
+  if (!isClientServiceType(input.serviceType)) {
+    return { applied: false, scopeRevision: null, accessStatus: null, invalidatedInviteCount: 0, reason: "invalid_input" };
+  }
+
+  if (input.expectedAccessStatus === "missing") {
+    if (input.expectedScopeRevision != null) {
+      return { applied: false, scopeRevision: null, accessStatus: null, invalidatedInviteCount: 0, reason: "expected_revision_must_be_null_for_missing" };
+    }
+  } else {
+    if (input.expectedScopeRevision == null) {
+      return { applied: false, scopeRevision: null, accessStatus: null, invalidatedInviteCount: 0, reason: "expected_revision_required" };
+    }
+  }
+
+  const expectedScopeRevision = normalizeScopeRevisionInput(input.expectedScopeRevision, "expectedScopeRevision");
+
+  const { data, error } = await supabase.rpc("authorize_client_service_access_admin_v2", {
+    p_actor_portal_user_id: input.actorPortalUserId,
+    p_actor_supabase_uid: actorSupabaseUid,
+    p_recipient_portal_user_id: input.recipientPortalUserId,
+    p_tenant_slug: tenantSlug,
+    p_service_type: input.serviceType,
+    p_expected_access_status: input.expectedAccessStatus,
+    p_expected_scope_revision: expectedScopeRevision,
+  });
+
+  if (error) {
+    throwRpcTransportError(fnName, error);
+  }
+
+  const row = toRpcRow(data, fnName);
+  const applied = readBooleanField(row, "applied", fnName);
+  const reason = readNullableTextField(row, "reason", fnName);
+  assertAppliedReasonConsistency(applied, reason, fnName);
+
+  return {
+    applied: readBooleanField(row, "applied", fnName),
+    scopeRevision: readNullableScopeRevision(row, "scope_revision", fnName),
+    accessStatus: readNullableAccessStatusField(row, "access_status", fnName),
+    invalidatedInviteCount: readNonNegativeIntegerField(row, "invalidated_invite_count", fnName),
+    reason: readNullableTextField(row, "reason", fnName),
+  };
+}
+
+export async function issueClientServiceInviteAdminV2(input: {
+  actorPortalUserId: number;
+  actorSupabaseUid: string;
+  recipientPortalUserId: number;
+  tenantSlug: string;
+  serviceType: ClientServiceType;
+  inviteToken: string;
+  supabaseLink: string;
+  expectedEmail: string;
+  expiresAtIso: string;
+  expectedScopeRevision: ServiceScopeRevision | number | bigint;
+}): Promise<IssueClientServiceInviteAdminV2Result> {
+  const fnName = "issueClientServiceInviteAdminV2";
+  const tenantSlug = sanitizeTenantSlug(input.tenantSlug);
+  const actorSupabaseUid = String(input.actorSupabaseUid || "").trim();
+  const inviteToken = String(input.inviteToken || "").trim();
+  const supabaseLink = String(input.supabaseLink || "").trim();
+  const expectedEmail = String(input.expectedEmail || "").trim().toLowerCase();
+  const expiresAtIso = String(input.expiresAtIso || "").trim();
+
+  if (
+    !isSafeIntegerId(input.actorPortalUserId) ||
+    !isSafeIntegerId(input.recipientPortalUserId) ||
+    !tenantSlug ||
+    !actorSupabaseUid ||
+    !isClientServiceType(input.serviceType) ||
+    !inviteToken ||
+    !supabaseLink ||
+    !expectedEmail ||
+    !expiresAtIso
+  ) {
+    return {
+      applied: false,
+      inviteId: null,
+      inviteToken: null,
+      tenantSlug: null,
+      serviceType: null,
+      scopeRevision: null,
+      replacedCount: 0,
+      actionablePending: false,
+      reason: "invalid_input",
+    };
+  }
+
+  const expectedScopeRevision = normalizeScopeRevisionInput(input.expectedScopeRevision, "expectedScopeRevision");
+
+  const { data, error } = await supabase.rpc("issue_client_service_invite_admin_v2", {
+    p_actor_portal_user_id: input.actorPortalUserId,
+    p_actor_supabase_uid: actorSupabaseUid,
+    p_recipient_portal_user_id: input.recipientPortalUserId,
+    p_tenant_slug: tenantSlug,
+    p_service_type: input.serviceType,
+    p_invite_token: inviteToken,
+    p_supabase_link: supabaseLink,
+    p_expected_email: expectedEmail,
+    p_expires_at: expiresAtIso,
+    p_expected_scope_revision: expectedScopeRevision,
+  });
+
+  if (error) {
+    throwRpcTransportError(fnName, error);
+  }
+
+  const row = toRpcRow(data, fnName);
+  const applied = readBooleanField(row, "applied", fnName);
+  const reason = readNullableTextField(row, "reason", fnName);
+  assertAppliedReasonConsistency(applied, reason, fnName);
+
+  return {
+    applied: readBooleanField(row, "applied", fnName),
+    inviteId: readNullableTextField(row, "invite_id", fnName),
+    inviteToken: readNullableTextField(row, "invite_token", fnName),
+    tenantSlug: readNullableTextField(row, "tenant_slug", fnName),
+    serviceType: readNullableServiceTypeField(row, "service_type", fnName),
+    scopeRevision: readNullableScopeRevision(row, "scope_revision", fnName),
+    replacedCount: readNonNegativeIntegerField(row, "replaced_count", fnName),
+    actionablePending: readBooleanField(row, "actionable_pending", fnName),
+    reason: readNullableTextField(row, "reason", fnName),
+  };
+}
+
+export async function acceptPortalInviteServiceAtomicV2(input: {
+  inviteToken: string;
+  portalUserId: number;
+  supabaseUid: string;
+  userEmail: string;
+}): Promise<AcceptPortalInviteServiceAtomicV2Result> {
+  const fnName = "acceptPortalInviteServiceAtomicV2";
+  const inviteToken = String(input.inviteToken || "").trim();
+  const supabaseUid = String(input.supabaseUid || "").trim();
+  const userEmail = String(input.userEmail || "").trim().toLowerCase();
+
+  if (!inviteToken || !isSafeIntegerId(input.portalUserId) || !supabaseUid || !userEmail) {
+    return {
+      applied: false,
+      inviteId: null,
+      tenantSlug: null,
+      serviceType: null,
+      scopeRevision: null,
+      membershipApplied: false,
+      accessApplied: false,
+      inviteUsed: false,
+      reason: "invalid_input",
+      currentAccessStatus: null,
+    };
+  }
+
+  const { data, error } = await supabase.rpc("accept_portal_invite_service_atomic_v2", {
+    p_invite_token: inviteToken,
+    p_portal_user_id: input.portalUserId,
+    p_supabase_uid: supabaseUid,
+    p_user_email: userEmail,
+  });
+
+  if (error) {
+    throwRpcTransportError(fnName, error);
+  }
+
+  const row = toRpcRow(data, fnName);
+  const applied = readBooleanField(row, "applied", fnName);
+  const reason = readNullableTextField(row, "reason", fnName);
+  assertAppliedReasonConsistency(applied, reason, fnName);
+
+  return {
+    applied: readBooleanField(row, "applied", fnName),
+    inviteId: readNullableTextField(row, "invite_id", fnName),
+    tenantSlug: readNullableTextField(row, "tenant_slug", fnName),
+    serviceType: readNullableServiceTypeField(row, "service_type", fnName),
+    scopeRevision: readNullableScopeRevision(row, "scope_revision", fnName),
+    membershipApplied: readBooleanField(row, "membership_applied", fnName),
+    accessApplied: readBooleanField(row, "access_applied", fnName),
+    inviteUsed: readBooleanField(row, "invite_used", fnName),
+    reason: readNullableTextField(row, "reason", fnName),
+    currentAccessStatus: readNullableAccessStatusField(row, "current_access_status", fnName),
+  };
+}
+
+export async function revokeClientServiceInviteAdminV2(input: {
+  actorPortalUserId: number;
+  actorSupabaseUid: string;
+  inviteId: string;
+  expectedScopeRevision: ServiceScopeRevision | number | bigint;
+}): Promise<RevokeClientServiceInviteAdminV2Result> {
+  const fnName = "revokeClientServiceInviteAdminV2";
+  const actorSupabaseUid = String(input.actorSupabaseUid || "").trim();
+  const inviteId = String(input.inviteId || "").trim();
+
+  if (!isSafeIntegerId(input.actorPortalUserId) || !actorSupabaseUid || !inviteId) {
+    return {
+      applied: false,
+      inviteId: null,
+      tenantSlug: null,
+      serviceType: null,
+      scopeRevision: null,
+      reason: "invalid_input",
+    };
+  }
+
+  const expectedScopeRevision = normalizeScopeRevisionInput(input.expectedScopeRevision, "expectedScopeRevision");
+
+  const { data, error } = await supabase.rpc("revoke_client_service_invite_admin_v2", {
+    p_actor_portal_user_id: input.actorPortalUserId,
+    p_actor_supabase_uid: actorSupabaseUid,
+    p_invite_id: inviteId,
+    p_expected_scope_revision: expectedScopeRevision,
+  });
+
+  if (error) {
+    throwRpcTransportError(fnName, error);
+  }
+
+  const row = toRpcRow(data, fnName);
+  const applied = readBooleanField(row, "applied", fnName);
+  const reason = readNullableTextField(row, "reason", fnName);
+  assertAppliedReasonConsistency(applied, reason, fnName);
+
+  return {
+    applied: readBooleanField(row, "applied", fnName),
+    inviteId: readNullableTextField(row, "invite_id", fnName),
+    tenantSlug: readNullableTextField(row, "tenant_slug", fnName),
+    serviceType: readNullableServiceTypeField(row, "service_type", fnName),
+    scopeRevision: readNullableScopeRevision(row, "scope_revision", fnName),
+    reason: readNullableTextField(row, "reason", fnName),
+  };
+}
+
+export async function compensateClientServiceInviteDeliveryFailureV2(input: {
+  actorPortalUserId: number;
+  actorSupabaseUid: string;
+  inviteId: string;
+  inviteToken: string;
+  expectedScopeRevision: ServiceScopeRevision | number | bigint;
+  failureClass: DeliveryFailureClassification;
+}): Promise<CompensateClientServiceInviteDeliveryFailureV2Result> {
+  const fnName = "compensateClientServiceInviteDeliveryFailureV2";
+  const actorSupabaseUid = String(input.actorSupabaseUid || "").trim();
+  const inviteId = String(input.inviteId || "").trim();
+  const inviteToken = String(input.inviteToken || "").trim();
+
+  if (
+    !isSafeIntegerId(input.actorPortalUserId) ||
+    !actorSupabaseUid ||
+    !inviteId ||
+    !inviteToken ||
+    (input.failureClass !== "definitive_failure" && input.failureClass !== "uncertain_delivery")
+  ) {
+    return {
+      applied: false,
+      inviteId: null,
+      protectedNewerInvite: false,
+      scopeRevision: null,
+      reason: "invalid_input",
+    };
+  }
+
+  const expectedScopeRevision = normalizeScopeRevisionInput(input.expectedScopeRevision, "expectedScopeRevision");
+
+  const { data, error } = await supabase.rpc("compensate_client_service_invite_delivery_failure_v2", {
+    p_actor_portal_user_id: input.actorPortalUserId,
+    p_actor_supabase_uid: actorSupabaseUid,
+    p_invite_id: inviteId,
+    p_invite_token: inviteToken,
+    p_expected_scope_revision: expectedScopeRevision,
+    p_failure_class: input.failureClass,
+  });
+
+  if (error) {
+    throwRpcTransportError(fnName, error);
+  }
+
+  const row = toRpcRow(data, fnName);
+  const applied = readBooleanField(row, "applied", fnName);
+  const reason = readNullableTextField(row, "reason", fnName);
+  assertAppliedReasonConsistency(applied, reason, fnName);
+
+  return {
+    applied: readBooleanField(row, "applied", fnName),
+    inviteId: readNullableTextField(row, "invite_id", fnName),
+    protectedNewerInvite: readBooleanField(row, "protected_newer_invite", fnName),
+    scopeRevision: readNullableScopeRevision(row, "scope_revision", fnName),
+    reason: readNullableTextField(row, "reason", fnName),
+  };
+}
+
+export type ClientServiceAccessScopeRecord = {
+  portalUserId: number;
+  tenantSlug: string;
+  serviceType: ClientServiceType;
+  accessStatus: ClientServiceAccessStatus;
+  scopeRevision: ServiceScopeRevision;
+};
+
+export async function getClientServiceAccessScope(input: {
+  portalUserId: number;
+  tenantSlug: string;
+  serviceType: ClientServiceType;
+}): Promise<ClientServiceAccessScopeRecord | null> {
+  const fnName = "getClientServiceAccessScope";
+  const tenantSlug = sanitizeTenantSlug(input.tenantSlug);
+  if (!isSafeIntegerId(input.portalUserId) || !tenantSlug || !isClientServiceType(input.serviceType)) {
+    return null;
+  }
+
+  const { data, error } = await supabase
+    .from("client_service_access")
+    .select("portal_user_id,tenant_slug,service_type,access_status,scope_revision")
+    .eq("portal_user_id", input.portalUserId)
+    .eq("tenant_slug", tenantSlug)
+    .eq("service_type", input.serviceType)
+    .maybeSingle();
+
+  if (error) {
+    throwQueryTransportError(fnName, error);
+  }
+
+  if (!data) return null;
+
+  const row = data as Record<string, unknown>;
+  const serviceType = row.service_type;
+  const accessStatus = row.access_status;
+
+  if (!isClientServiceType(serviceType)) {
+    throw new Error(`${fnName}: malformed service_type`);
+  }
+  if (!isClientServiceAccessStatus(accessStatus)) {
+    throw new Error(`${fnName}: malformed access_status`);
+  }
+
+  const scopeRevision = readNullableScopeRevision(row, "scope_revision", fnName);
+  if (!scopeRevision) {
+    throw new Error(`${fnName}: missing scope_revision`);
+  }
+
+  return {
+    portalUserId: readSafeBigintAsNumber(row.portal_user_id, "portal_user_id", fnName),
+    tenantSlug: String(row.tenant_slug ?? ""),
+    serviceType,
+    accessStatus,
+    scopeRevision,
+  };
+}
+
+export type TenantServiceAssignmentScopeRecord = {
+  tenantSlug: string;
+  serviceType: ClientServiceType;
+  serviceStatus: TenantServiceAssignmentStatus;
+};
+
+function isTenantServiceAssignmentStatus(value: unknown): value is TenantServiceAssignmentStatus {
+  return value === "active" || value === "inactive" || value === "churned";
+}
+
+export async function getTenantServiceAssignmentScope(input: {
+  tenantSlug: string;
+  serviceType: ClientServiceType;
+}): Promise<TenantServiceAssignmentScopeRecord | null> {
+  const fnName = "getTenantServiceAssignmentScope";
+  const tenantSlug = sanitizeTenantSlug(input.tenantSlug);
+  if (!tenantSlug || !isClientServiceType(input.serviceType)) return null;
+
+  const { data, error } = await supabase
+    .from("tenant_service_assignments")
+    .select("tenant_slug,service_type,service_status")
+    .eq("tenant_slug", tenantSlug)
+    .eq("service_type", input.serviceType)
+    .maybeSingle();
+
+  if (error) {
+    throwQueryTransportError(fnName, error);
+  }
+
+  if (!data) return null;
+
+  const row = data as Record<string, unknown>;
+  const serviceType = row.service_type;
+  const serviceStatus = row.service_status;
+
+  if (!isClientServiceType(serviceType)) {
+    throw new Error(`${fnName}: malformed service_type`);
+  }
+  if (!isTenantServiceAssignmentStatus(serviceStatus)) {
+    throw new Error(`${fnName}: malformed service_status`);
+  }
+
+  return {
+    tenantSlug: String(row.tenant_slug ?? ""),
+    serviceType,
+    serviceStatus,
+  };
+}
+
+export type InvitationRoutingClass =
+  | "legacy_client_unscoped"
+  | "scoped_client_monthly"
+  | "scoped_client_tax"
+  | "staff_unscoped"
+  | "staff_scoped_invalid"
+  | "client_inconsistent"
+  | "unknown_invite_type";
+
+export type InvitationRoutingMetadata = {
+  invitationId: string;
+  inviteToken: string;
+  tenantSlug: string;
+  inviteType: string;
+  serviceType: ClientServiceType | null;
+  intendedPortalUserId: number | null;
+  normalizedEmail: string;
+  status: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  routingClass: InvitationRoutingClass;
+};
+
+function classifyInvitationRouting(row: {
+  inviteType: string;
+  serviceType: ClientServiceType | null;
+  intendedPortalUserId: number | null;
+}): InvitationRoutingClass {
+  if (row.inviteType === "client") {
+    if (row.serviceType == null && row.intendedPortalUserId == null) return "legacy_client_unscoped";
+    if (row.serviceType === "monthly" && row.intendedPortalUserId != null) return "scoped_client_monthly";
+    if (row.serviceType === "tax" && row.intendedPortalUserId != null) return "scoped_client_tax";
+    return "client_inconsistent";
+  }
+
+  if (row.inviteType === "staff") {
+    if (row.serviceType == null && row.intendedPortalUserId == null) return "staff_unscoped";
+    return "staff_scoped_invalid";
+  }
+
+  return "unknown_invite_type";
+}
+
+function toInvitationRoutingMetadata(row: Record<string, unknown>, fnName: string): InvitationRoutingMetadata {
+  const invitationId = readNullableTextField(row, "id", fnName);
+  const inviteToken = readNullableTextField(row, "invite_token", fnName);
+  const tenantSlug = readNullableTextField(row, "tenant_slug", fnName);
+  const inviteType = readNullableTextField(row, "invite_type", fnName);
+  const status = readNullableTextField(row, "status", fnName);
+
+  if (!invitationId || !inviteToken || !tenantSlug || !inviteType || !status) {
+    throw new Error(`${fnName}: malformed invitation routing row`);
+  }
+
+  const rawServiceType = row.service_type;
+  const serviceType = rawServiceType == null ? null : isClientServiceType(rawServiceType) ? rawServiceType : null;
+
+  let intendedPortalUserId: number | null = null;
+  if (row.intended_portal_user_id != null) {
+    intendedPortalUserId = readSafeBigintAsNumber(row.intended_portal_user_id, "intended_portal_user_id", fnName);
+  }
+
+  const normalizedEmail = String(row.email ?? "").trim().toLowerCase();
+
+  const routingClass = classifyInvitationRouting({
+    inviteType,
+    serviceType,
+    intendedPortalUserId,
+  });
+
+  return {
+    invitationId,
+    inviteToken,
+    tenantSlug,
+    inviteType,
+    serviceType,
+    intendedPortalUserId,
+    normalizedEmail,
+    status,
+    expiresAt: readNullableTextField(row, "expires_at", fnName),
+    revokedAt: readNullableTextField(row, "revoked_at", fnName),
+    routingClass,
+  };
+}
+
+export async function getInvitationRoutingMetadataByToken(inviteToken: string): Promise<InvitationRoutingMetadata | null> {
+  const fnName = "getInvitationRoutingMetadataByToken";
+  const token = String(inviteToken || "").trim();
+  if (!token) return null;
+
+  const { data, error } = await supabase
+    .from("portal_invites")
+    .select("id,invite_token,tenant_slug,invite_type,service_type,intended_portal_user_id,email,status,expires_at,revoked_at")
+    .eq("invite_token", token)
+    .maybeSingle();
+
+  if (error) {
+    throwQueryTransportError(fnName, error);
+  }
+
+  if (!data) return null;
+  return toInvitationRoutingMetadata(data as Record<string, unknown>, fnName);
+}
+
+export async function getInvitationRoutingMetadataById(inviteId: string): Promise<InvitationRoutingMetadata | null> {
+  const fnName = "getInvitationRoutingMetadataById";
+  const id = String(inviteId || "").trim();
+  if (!id) return null;
+
+  const { data, error } = await supabase
+    .from("portal_invites")
+    .select("id,invite_token,tenant_slug,invite_type,service_type,intended_portal_user_id,email,status,expires_at,revoked_at")
+    .eq("id", id)
+    .maybeSingle();
+
+  if (error) {
+    throwQueryTransportError(fnName, error);
+  }
+
+  if (!data) return null;
+  return toInvitationRoutingMetadata(data as Record<string, unknown>, fnName);
+}
+
+// ─── Service-aware invitation orchestration (inactive / fail-closed) ─────────
+
+const SERVICE_AWARE_INVITATION_ORCHESTRATION_ENABLED = false as const;
+
+export function isServiceAwareInvitationOrchestrationEnabled(): boolean {
+  return SERVICE_AWARE_INVITATION_ORCHESTRATION_ENABLED;
+}
+
+export type ServiceAwareActivationEligibility = {
+  eligible: boolean;
+  reason: ScopedServiceOperationBlockReason | null;
+};
+
+export type TrustedServiceOperationContext = {
+  actorPortalUserId: number;
+  actorSupabaseUid: string;
+  recipientPortalUserId: number;
+  recipientEmail: string;
+  tenantSlug: string;
+  serviceType: ClientServiceType;
+};
+
+export type ScopedAuthorizationResolution =
+  | { kind: "missing" }
+  | { kind: "existing"; expectedStatus: ClientServiceAccessStatus; expectedScopeRevision: ServiceScopeRevision | number | bigint };
+
+export type ScopedIssueOperationKind = "issue" | "resend_or_replace";
+
+export type ScopedIssueOperationInput = {
+  context: TrustedServiceOperationContext;
+  operationKind: ScopedIssueOperationKind;
+  expectedScopeRevision: ServiceScopeRevision | number | bigint;
+  inviteToken: string;
+  supabaseLink: string;
+  expiresAtIso: string;
+};
+
+export type ScopedIssueDecision = {
+  shouldSendEmail: boolean;
+  issuanceClass:
+    | "new_successful_issuance"
+    | "persisted_token_retry_pending"
+    | "persisted_token_retry_expired"
+    | "persisted_token_retry_historical"
+    | "token_conflict"
+    | "stale_scope_revision"
+    | "service_invites_not_activated"
+    | "business_refusal";
+};
+
+export type ScopedIssueOrchestrationResult = {
+  applied: boolean;
+  blocked: boolean;
+  reason: string;
+  decision: ScopedIssueDecision;
+  issuance: IssueClientServiceInviteAdminV2Result | null;
+};
+
+export type ScopedAuthorizeOrchestrationResult = {
+  applied: boolean;
+  blocked: boolean;
+  reason: string;
+  authorization: AuthorizeClientServiceAccessAdminV2Result | null;
+};
+
+export type ScopedRevokeOrchestrationResult = {
+  applied: boolean;
+  blocked: boolean;
+  reason: string;
+  revocation: RevokeClientServiceInviteAdminV2Result | null;
+};
+
+export type InviteDeliverySubmissionClassification =
+  | "provider_submission_accepted"
+  | "definitive_submission_failure"
+  | "uncertain_submission_outcome";
+
+export type InviteDeliveryEvidence = {
+  providerAccepted?: boolean;
+  definitiveFailure?: boolean;
+  ambiguousFailure?: boolean;
+};
+
+export type ScopedCompensationOrchestrationResult = {
+  applied: boolean;
+  blocked: boolean;
+  reason: string;
+  eligibleForCompensation: boolean;
+  deliveryClassification: InviteDeliverySubmissionClassification;
+  compensation: CompensateClientServiceInviteDeliveryFailureV2Result | null;
+};
+
+function isLikelyUuid(value: string): boolean {
+  const s = String(value || "").trim();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
+}
+
+function normalizeEmailForScopedOps(value: string): string {
+  return String(value || "").trim().toLowerCase();
+}
+
+function getServiceAwareActivationEligibility(): ServiceAwareActivationEligibility {
+  if (!SERVICE_AWARE_INVITATION_ORCHESTRATION_ENABLED) {
+    return { eligible: false, reason: "service_aware_invitation_orchestration_disabled" };
+  }
+  return { eligible: true, reason: null };
+}
+
+function validateTrustedServiceOperationContext(context: TrustedServiceOperationContext): { valid: boolean; reason: string | null } {
+  const tenantSlug = sanitizeTenantSlug(context.tenantSlug);
+  const actorUid = String(context.actorSupabaseUid || "").trim();
+  const recipientEmail = normalizeEmailForScopedOps(context.recipientEmail);
+
+  if (!isSafeIntegerId(context.actorPortalUserId)) return { valid: false, reason: "invalid_actor_portal_user_id" };
+  if (!isSafeIntegerId(context.recipientPortalUserId)) return { valid: false, reason: "invalid_recipient_portal_user_id" };
+  if (!actorUid) return { valid: false, reason: "invalid_actor_supabase_uid" };
+  if (!recipientEmail) return { valid: false, reason: "invalid_recipient_email" };
+  if (!tenantSlug) return { valid: false, reason: "invalid_tenant_slug" };
+  if (!isClientServiceType(context.serviceType)) return { valid: false, reason: "invalid_service_type" };
+
+  return { valid: true, reason: null };
+}
+
+function buildDisabledIssueResult(reason: string): ScopedIssueOrchestrationResult {
+  return {
+    applied: false,
+    blocked: true,
+    reason,
+    decision: {
+      shouldSendEmail: false,
+      issuanceClass: "service_invites_not_activated",
+    },
+    issuance: null,
+  };
+}
+
+function buildDisabledAuthorizeResult(reason: string): ScopedAuthorizeOrchestrationResult {
+  return {
+    applied: false,
+    blocked: true,
+    reason,
+    authorization: null,
+  };
+}
+
+function buildDisabledRevokeResult(reason: string): ScopedRevokeOrchestrationResult {
+  return {
+    applied: false,
+    blocked: true,
+    reason,
+    revocation: null,
+  };
+}
+
+function buildDisabledCompensationResult(reason: string): ScopedCompensationOrchestrationResult {
+  return {
+    applied: false,
+    blocked: true,
+    reason,
+    eligibleForCompensation: false,
+    deliveryClassification: "uncertain_submission_outcome",
+    compensation: null,
+  };
+}
+
+function classifyIssueDecision(result: IssueClientServiceInviteAdminV2Result): ScopedIssueDecision {
+  const reason = result.reason;
+  const retryClass = classifyServiceInviteIssueReason(reason);
+
+  if (result.applied && result.actionablePending) {
+    return {
+      shouldSendEmail: true,
+      issuanceClass: "new_successful_issuance",
+    };
+  }
+
+  switch (retryClass) {
+    case "token_retry_pending":
+      return { shouldSendEmail: false, issuanceClass: "persisted_token_retry_pending" };
+    case "token_retry_expired":
+      return { shouldSendEmail: false, issuanceClass: "persisted_token_retry_expired" };
+    case "token_retry_historical":
+      return { shouldSendEmail: false, issuanceClass: "persisted_token_retry_historical" };
+    case "token_conflict":
+      return { shouldSendEmail: false, issuanceClass: "token_conflict" };
+    case "stale_scope_revision":
+      return { shouldSendEmail: false, issuanceClass: "stale_scope_revision" };
+    case "service_invites_not_activated":
+      return { shouldSendEmail: false, issuanceClass: "service_invites_not_activated" };
+    default:
+      return { shouldSendEmail: false, issuanceClass: "business_refusal" };
+  }
+}
+
+export function classifyInviteDeliverySubmissionOutcome(evidence: InviteDeliveryEvidence): InviteDeliverySubmissionClassification {
+  if (evidence.providerAccepted === true) return "provider_submission_accepted";
+  if (evidence.definitiveFailure === true && evidence.ambiguousFailure !== true) return "definitive_submission_failure";
+  return "uncertain_submission_outcome";
+}
+
+export async function orchestrateInitialServiceAuthorization(input: {
+  context: TrustedServiceOperationContext;
+}): Promise<ScopedAuthorizeOrchestrationResult> {
+  const eligibility = getServiceAwareActivationEligibility();
+  if (!eligibility.eligible) {
+    return buildDisabledAuthorizeResult(eligibility.reason ?? "service_aware_invitation_orchestration_disabled");
+  }
+
+  const contextCheck = validateTrustedServiceOperationContext(input.context);
+  if (!contextCheck.valid) {
+    return { applied: false, blocked: false, reason: contextCheck.reason ?? "invalid_context", authorization: null };
+  }
+
+  const authorization = await authorizeClientServiceAccessAdminV2({
+    actorPortalUserId: input.context.actorPortalUserId,
+    actorSupabaseUid: String(input.context.actorSupabaseUid).trim(),
+    recipientPortalUserId: input.context.recipientPortalUserId,
+    tenantSlug: sanitizeTenantSlug(input.context.tenantSlug),
+    serviceType: input.context.serviceType,
+    expectedAccessStatus: "missing",
+    expectedScopeRevision: null,
+  });
+
+  return {
+    applied: authorization.applied,
+    blocked: false,
+    reason: authorization.reason ?? (authorization.applied ? "authorized" : "authorization_refused"),
+    authorization,
+  };
+}
+
+export async function orchestrateFreshRevokedServiceAuthorization(input: {
+  context: TrustedServiceOperationContext;
+  expectedScopeRevision: ServiceScopeRevision | number | bigint;
+}): Promise<ScopedAuthorizeOrchestrationResult> {
+  const eligibility = getServiceAwareActivationEligibility();
+  if (!eligibility.eligible) {
+    return buildDisabledAuthorizeResult(eligibility.reason ?? "service_aware_invitation_orchestration_disabled");
+  }
+
+  const contextCheck = validateTrustedServiceOperationContext(input.context);
+  if (!contextCheck.valid) {
+    return { applied: false, blocked: false, reason: contextCheck.reason ?? "invalid_context", authorization: null };
+  }
+
+  const authorization = await authorizeClientServiceAccessAdminV2({
+    actorPortalUserId: input.context.actorPortalUserId,
+    actorSupabaseUid: String(input.context.actorSupabaseUid).trim(),
+    recipientPortalUserId: input.context.recipientPortalUserId,
+    tenantSlug: sanitizeTenantSlug(input.context.tenantSlug),
+    serviceType: input.context.serviceType,
+    expectedAccessStatus: "revoked",
+    expectedScopeRevision: input.expectedScopeRevision,
+  });
+
+  return {
+    applied: authorization.applied,
+    blocked: false,
+    reason: authorization.reason ?? (authorization.applied ? "authorized" : "authorization_refused"),
+    authorization,
+  };
+}
+
+export async function orchestrateServiceInviteIssuanceWithExistingAuthorization(input: ScopedIssueOperationInput): Promise<ScopedIssueOrchestrationResult> {
+  // This orchestration requires an existing pending_setup/granted authorization scope.
+  // It must never perform initial/fresh authorization implicitly.
+  const eligibility = getServiceAwareActivationEligibility();
+  if (!eligibility.eligible) {
+    return buildDisabledIssueResult(eligibility.reason ?? "service_aware_invitation_orchestration_disabled");
+  }
+
+  const contextCheck = validateTrustedServiceOperationContext(input.context);
+  if (!contextCheck.valid) {
+    return {
+      applied: false,
+      blocked: false,
+      reason: contextCheck.reason ?? "invalid_context",
+      decision: { shouldSendEmail: false, issuanceClass: "business_refusal" },
+      issuance: null,
+    };
+  }
+
+  const tenantSlug = sanitizeTenantSlug(input.context.tenantSlug);
+  const recipientEmail = normalizeEmailForScopedOps(input.context.recipientEmail);
+
+  const serviceAssignment = await getTenantServiceAssignmentScope({
+    tenantSlug,
+    serviceType: input.context.serviceType,
+  });
+
+  if (!serviceAssignment) {
+    return {
+      applied: false,
+      blocked: false,
+      reason: "service_assignment_missing",
+      decision: { shouldSendEmail: false, issuanceClass: "business_refusal" },
+      issuance: null,
+    };
+  }
+
+  const accessScope = await getClientServiceAccessScope({
+    portalUserId: input.context.recipientPortalUserId,
+    tenantSlug,
+    serviceType: input.context.serviceType,
+  });
+
+  if (!accessScope) {
+    return {
+      applied: false,
+      blocked: false,
+      reason: "authorization_missing",
+      decision: { shouldSendEmail: false, issuanceClass: "business_refusal" },
+      issuance: null,
+    };
+  }
+
+  if (accessScope.accessStatus !== "pending_setup" && accessScope.accessStatus !== "granted") {
+    return {
+      applied: false,
+      blocked: false,
+      reason: "authorization_not_issuable",
+      decision: { shouldSendEmail: false, issuanceClass: "business_refusal" },
+      issuance: null,
+    };
+  }
+
+  const normalizedExpected = normalizeScopeRevisionInput(input.expectedScopeRevision, "expectedScopeRevision");
+  if (normalizedExpected == null || normalizedExpected !== accessScope.scopeRevision) {
+    return {
+      applied: false,
+      blocked: false,
+      reason: "stale_scope_revision",
+      decision: { shouldSendEmail: false, issuanceClass: "stale_scope_revision" },
+      issuance: null,
+    };
+  }
+
+  const issuance = await issueClientServiceInviteAdminV2({
+    actorPortalUserId: input.context.actorPortalUserId,
+    actorSupabaseUid: String(input.context.actorSupabaseUid || "").trim(),
+    recipientPortalUserId: input.context.recipientPortalUserId,
+    tenantSlug,
+    serviceType: input.context.serviceType,
+    inviteToken: String(input.inviteToken || "").trim(),
+    supabaseLink: String(input.supabaseLink || "").trim(),
+    expectedEmail: recipientEmail,
+    expiresAtIso: String(input.expiresAtIso || "").trim(),
+    expectedScopeRevision: normalizedExpected,
+  });
+
+  const decision = classifyIssueDecision(issuance);
+
+  return {
+    applied: issuance.applied,
+    blocked: false,
+    reason: issuance.reason ?? (issuance.applied ? "issued" : "issuance_refused"),
+    decision,
+    issuance,
+  };
+}
+
+export async function orchestrateServiceInviteReplacementOrResendWithExistingAuthorization(input: ScopedIssueOperationInput): Promise<ScopedIssueOrchestrationResult> {
+  // Explicitly separate resend/replacement from authorization transitions.
+  // This path never auto-authorizes missing/revoked scopes.
+  return orchestrateServiceInviteIssuanceWithExistingAuthorization({
+    ...input,
+    operationKind: "resend_or_replace",
+  });
+}
+
+export async function orchestrateServiceInviteExactRevocation(input: {
+  actorPortalUserId: number;
+  actorSupabaseUid: string;
+  inviteId: string;
+  expectedScopeRevision: ServiceScopeRevision | number | bigint;
+}): Promise<ScopedRevokeOrchestrationResult> {
+  const eligibility = getServiceAwareActivationEligibility();
+  if (!eligibility.eligible) {
+    return buildDisabledRevokeResult(eligibility.reason ?? "service_aware_invitation_orchestration_disabled");
+  }
+
+  const actorUid = String(input.actorSupabaseUid || "").trim();
+  if (!isSafeIntegerId(input.actorPortalUserId) || !actorUid || !isLikelyUuid(input.inviteId)) {
+    return { applied: false, blocked: false, reason: "invalid_input", revocation: null };
+  }
+
+  const revocation = await revokeClientServiceInviteAdminV2({
+    actorPortalUserId: input.actorPortalUserId,
+    actorSupabaseUid: actorUid,
+    inviteId: input.inviteId,
+    expectedScopeRevision: input.expectedScopeRevision,
+  });
+
+  return {
+    applied: revocation.applied,
+    blocked: false,
+    reason: revocation.reason ?? (revocation.applied ? "revoked" : "revocation_refused"),
+    revocation,
+  };
+}
+
+export async function orchestrateScopedInviteDeliveryCompensation(input: {
+  actorPortalUserId: number;
+  actorSupabaseUid: string;
+  inviteId: string;
+  inviteToken: string;
+  expectedScopeRevision: ServiceScopeRevision | number | bigint;
+  deliveryEvidence: InviteDeliveryEvidence;
+}): Promise<ScopedCompensationOrchestrationResult> {
+  const eligibility = getServiceAwareActivationEligibility();
+  if (!eligibility.eligible) {
+    return buildDisabledCompensationResult(eligibility.reason ?? "service_aware_invitation_orchestration_disabled");
+  }
+
+  const deliveryClassification = classifyInviteDeliverySubmissionOutcome(input.deliveryEvidence);
+
+  if (deliveryClassification !== "definitive_submission_failure") {
+    return {
+      applied: false,
+      blocked: false,
+      reason: "compensation_not_eligible_for_uncertain_or_accepted_delivery",
+      eligibleForCompensation: false,
+      deliveryClassification,
+      compensation: null,
+    };
+  }
+
+  const actorUid = String(input.actorSupabaseUid || "").trim();
+  const inviteToken = String(input.inviteToken || "").trim();
+
+  if (!isSafeIntegerId(input.actorPortalUserId) || !actorUid || !isLikelyUuid(input.inviteId) || !inviteToken) {
+    return {
+      applied: false,
+      blocked: false,
+      reason: "invalid_input",
+      eligibleForCompensation: false,
+      deliveryClassification,
+      compensation: null,
+    };
+  }
+
+  const compensation = await compensateClientServiceInviteDeliveryFailureV2({
+    actorPortalUserId: input.actorPortalUserId,
+    actorSupabaseUid: actorUid,
+    inviteId: input.inviteId,
+    inviteToken,
+    expectedScopeRevision: input.expectedScopeRevision,
+    failureClass: "definitive_failure",
+  });
+
+  return {
+    applied: compensation.applied,
+    blocked: false,
+    reason: compensation.reason ?? (compensation.applied ? "compensated" : "compensation_refused"),
+    eligibleForCompensation: true,
+    deliveryClassification,
+    compensation,
+  };
 }

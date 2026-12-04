@@ -17,9 +17,13 @@ import {
   markInviteAccepted,
   getStaffAssignments,
   getInviteByToken,
+  getInvitationRoutingMetadataByToken,
   acceptInviteForPortalUserAtomic,
+  acceptPortalInviteServiceAtomicV2,
+  isServiceAwareInvitationOrchestrationEnabled,
   type PortalUser,
   type PortalTenant,
+  type InvitationRoutingMetadata,
 } from "./supabase";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { COOKIE_NAME } from "@shared/const";
@@ -29,6 +33,10 @@ const ONE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
 export const VIEW_AS_CLIENT_COOKIE = "portal_view_as_tenant";
 export const CLIENT_WORKSPACE_COOKIE = "portal_client_workspace_tenant";
 const INVITE_CONTEXT_COOKIE = "portal_invite_context";
+
+function normalizeEmail(value: string | null | undefined): string {
+  return String(value ?? "").trim().toLowerCase();
+}
 
 // ─── Session token helpers ────────────────────────────────────────────────────
 
@@ -112,11 +120,107 @@ export function registerAuthRoutes(app: Express) {
     res.clearCookie(INVITE_CONTEXT_COOKIE, { ...cookieOptions, path: "/" });
   }
 
+  type TrustedSupabaseAuthEvidence = {
+    uid: string;
+    email: string;
+  };
+
+  type InviteContextEligibility = {
+    hasContext: boolean;
+    context: { inviteToken: string; tenantSlug: string } | null;
+    routing: InvitationRoutingMetadata | null;
+    shouldAttemptClientAcceptance: boolean;
+    blockedReason: string | null;
+  };
+
+  function isScopedClientInviteRouting(meta: InvitationRoutingMetadata): boolean {
+    return meta.routingClass === "scoped_client_monthly" || meta.routingClass === "scoped_client_tax";
+  }
+
+  async function evaluateInviteContextEligibility(req: Request): Promise<InviteContextEligibility> {
+    const context = readInviteContext(req);
+    if (!context) {
+      return {
+        hasContext: false,
+        context: null,
+        routing: null,
+        shouldAttemptClientAcceptance: false,
+        blockedReason: null,
+      };
+    }
+
+    let routing: InvitationRoutingMetadata | null = null;
+    try {
+      routing = await getInvitationRoutingMetadataByToken(context.inviteToken);
+    } catch {
+      return {
+        hasContext: true,
+        context,
+        routing: null,
+        shouldAttemptClientAcceptance: false,
+        blockedReason: "invite_lookup_failed",
+      };
+    }
+
+    if (!routing) {
+      return {
+        hasContext: true,
+        context,
+        routing: null,
+        shouldAttemptClientAcceptance: false,
+        blockedReason: "invite_not_found",
+      };
+    }
+
+    if (routing.tenantSlug !== context.tenantSlug) {
+      return {
+        hasContext: true,
+        context,
+        routing,
+        shouldAttemptClientAcceptance: false,
+        blockedReason: "invite_context_tenant_mismatch",
+      };
+    }
+
+    if (
+      routing.routingClass === "unknown_invite_type" ||
+      routing.routingClass === "client_inconsistent" ||
+      routing.routingClass === "staff_scoped_invalid"
+    ) {
+      return {
+        hasContext: true,
+        context,
+        routing,
+        shouldAttemptClientAcceptance: false,
+        blockedReason: "unsupported_invitation_scope",
+      };
+    }
+
+    if (isScopedClientInviteRouting(routing) && !isServiceAwareInvitationOrchestrationEnabled()) {
+      return {
+        hasContext: true,
+        context,
+        routing,
+        shouldAttemptClientAcceptance: false,
+        blockedReason: "service_invites_not_activated",
+      };
+    }
+
+    return {
+      hasContext: true,
+      context,
+      routing,
+      shouldAttemptClientAcceptance: routing.routingClass === "legacy_client_unscoped" || isScopedClientInviteRouting(routing),
+      blockedReason: null,
+    };
+  }
+
   async function acceptInviteContextForClientSession(
     req: Request,
     res: Response,
     portalUser: PortalUser,
     contextOverride?: { inviteToken: string; tenantSlug: string } | null,
+    trustedSupabaseAuthEvidence?: TrustedSupabaseAuthEvidence | null,
   ): Promise<{
     applied: boolean;
     tenantSlug?: string;
@@ -131,14 +235,107 @@ export function registerAuthRoutes(app: Express) {
       return { applied: false, reason: "missing_context" };
     }
 
+    let routing: InvitationRoutingMetadata | null = null;
+    try {
+      routing = await getInvitationRoutingMetadataByToken(context.inviteToken);
+    } catch {
+      clearInviteContext(req, res);
+      return { applied: false, reason: "invite_lookup_failed" };
+    }
+
+    if (!routing) {
+      clearInviteContext(req, res);
+      return { applied: false, reason: "invite_not_found" };
+    }
+
+    if (routing.routingClass === "staff_unscoped") {
+      clearInviteContext(req, res);
+      return { applied: false, reason: "staff_invite_not_supported_in_client_acceptance" };
+    }
+
+    if (
+      routing.routingClass === "unknown_invite_type" ||
+      routing.routingClass === "client_inconsistent" ||
+      routing.routingClass === "staff_scoped_invalid"
+    ) {
+      clearInviteContext(req, res);
+      return { applied: false, reason: "unsupported_invitation_scope" };
+    }
+
+    if (isScopedClientInviteRouting(routing)) {
+      // Fail closed before any scoped side effects while feature remains inactive.
+      if (!isServiceAwareInvitationOrchestrationEnabled()) {
+        clearInviteContext(req, res);
+        return { applied: false, reason: "service_invites_not_activated" };
+      }
+
+      if (!trustedSupabaseAuthEvidence?.uid || !trustedSupabaseAuthEvidence?.email) {
+        clearInviteContext(req, res);
+        return { applied: false, reason: "scoped_requires_verified_supabase_auth" };
+      }
+
+      if (!routing.intendedPortalUserId || routing.intendedPortalUserId !== portalUser.id) {
+        clearInviteContext(req, res);
+        return { applied: false, reason: "intended_recipient_mismatch" };
+      }
+
+      const portalUserUid = String(portalUser.supabase_uid ?? "").trim();
+      if (!portalUserUid || portalUserUid !== trustedSupabaseAuthEvidence.uid) {
+        clearInviteContext(req, res);
+        return { applied: false, reason: "supabase_uid_mismatch" };
+      }
+
+      const authEmail = normalizeEmail(trustedSupabaseAuthEvidence.email);
+      const sessionEmail = normalizeEmail(portalUser.email);
+      if (!authEmail || !sessionEmail || authEmail !== sessionEmail) {
+        clearInviteContext(req, res);
+        return { applied: false, reason: "authenticated_email_mismatch" };
+      }
+
+      const inviteEmail = normalizeEmail(routing.normalizedEmail);
+      if (!inviteEmail || inviteEmail !== sessionEmail) {
+        clearInviteContext(req, res);
+        return { applied: false, reason: "invitation_email_mismatch" };
+      }
+
+      if (routing.tenantSlug !== context.tenantSlug) {
+        clearInviteContext(req, res);
+        return { applied: false, reason: "invite_context_tenant_mismatch" };
+      }
+
+      try {
+        const acceptance = await acceptPortalInviteServiceAtomicV2({
+          inviteToken: context.inviteToken,
+          portalUserId: portalUser.id,
+          supabaseUid: trustedSupabaseAuthEvidence.uid,
+          userEmail: trustedSupabaseAuthEvidence.email,
+        });
+
+        if (!acceptance.applied || !acceptance.tenantSlug) {
+          clearInviteContext(req, res);
+          return { applied: false, reason: acceptance.reason ?? "scoped_invite_not_accepted" };
+        }
+
+        const cookieOptions = getSessionCookieOptions(req);
+        res.cookie(CLIENT_WORKSPACE_COOKIE, acceptance.tenantSlug, { ...cookieOptions, maxAge: ONE_YEAR_MS });
+        clearInviteContext(req, res);
+
+        return { applied: true, tenantSlug: acceptance.tenantSlug };
+      } catch {
+        clearInviteContext(req, res);
+        return { applied: false, reason: "scoped_invite_accept_failed" };
+      }
+    }
+
+    // Legacy null-service client invite path remains unchanged.
     const invite = await getInviteByToken(context.inviteToken);
     if (!invite) {
       clearInviteContext(req, res);
       return { applied: false, reason: "invite_not_found" };
     }
 
-    const inviteEmail = String(invite.email || "").trim().toLowerCase();
-    const sessionEmail = String(portalUser.email || "").trim().toLowerCase();
+    const inviteEmail = normalizeEmail(invite.email);
+    const sessionEmail = normalizeEmail(portalUser.email);
     if (!inviteEmail || !sessionEmail || inviteEmail !== sessionEmail) {
       clearInviteContext(req, res);
       return { applied: false, reason: "email_mismatch" };
@@ -164,10 +361,9 @@ export function registerAuthRoutes(app: Express) {
       clearInviteContext(req, res);
 
       return { applied: true, tenantSlug: acceptance.tenantSlug };
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+    } catch {
       clearInviteContext(req, res);
-      return { applied: false, reason: msg || "invite_accept_failed" };
+      return { applied: false, reason: "invite_accept_failed" };
     }
   }
 
@@ -178,29 +374,40 @@ export function registerAuthRoutes(app: Express) {
       return;
     }
 
-    const { data: invite, error } = await supabase
-      .from("portal_invites")
-      .select("invite_token, status, tenant_slug, expires_at, revoked_at, supabase_link, email")
-      .eq("invite_token", rawToken)
-      .maybeSingle();
-
-    if (error || !invite) {
+    let routing: InvitationRoutingMetadata | null = null;
+    try {
+      routing = await getInvitationRoutingMetadataByToken(rawToken);
+    } catch {
       res.status(404).send("Invite not found");
       return;
     }
 
-    const now = Date.now();
-    const expiresAtMs = invite.expires_at ? new Date(invite.expires_at).getTime() : NaN;
+    if (!routing) {
+      res.status(404).send("Invite not found");
+      return;
+    }
 
-    if (invite.revoked_at) {
+    if (
+      routing.routingClass === "unknown_invite_type" ||
+      routing.routingClass === "client_inconsistent" ||
+      routing.routingClass === "staff_scoped_invalid"
+    ) {
+      res.status(403).send("Invitation scope is invalid.");
+      return;
+    }
+
+    const now = Date.now();
+    const expiresAtMs = routing.expiresAt ? new Date(routing.expiresAt).getTime() : NaN;
+
+    if (routing.revokedAt) {
       res.status(410).send("Invite no longer valid");
       return;
     }
 
-    if (invite.status !== "pending") {
-      if (invite.status === "expired") {
+    if (routing.status !== "pending") {
+      if (routing.status === "expired") {
         res.status(410).send("Invite expired");
-      } else if (invite.status === "revoked") {
+      } else if (routing.status === "revoked") {
         res.status(410).send("Invite no longer valid");
       } else {
         res.status(404).send("Invite not found");
@@ -208,17 +415,34 @@ export function registerAuthRoutes(app: Express) {
       return;
     }
 
-    if (Number.isFinite(expiresAtMs) && expiresAtMs <= now) {
+    if (!Number.isFinite(expiresAtMs)) {
+      res.status(403).send("Invitation scope is invalid.");
+      return;
+    }
+
+    if (expiresAtMs <= now) {
       res.status(410).send("Invite expired");
       return;
     }
 
-    if (!invite.supabase_link) {
+    if (isScopedClientInviteRouting(routing) && !isServiceAwareInvitationOrchestrationEnabled()) {
+      res.status(403).send("Service-specific invitations are not active yet.");
+      return;
+    }
+
+    const invite = await getInviteByToken(rawToken);
+    if (!invite || !invite.supabase_link) {
       res.status(404).send("Invite not found");
       return;
     }
 
-    writeInviteContext(req, res, rawToken, String(invite.tenant_slug || ""));
+    if (routing.routingClass === "staff_unscoped") {
+      // Staff invitation redirect only after status/revocation/expiry/link validations.
+      res.redirect(302, invite.supabase_link);
+      return;
+    }
+
+    writeInviteContext(req, res, rawToken, routing.tenantSlug);
 
     const existingUser = await getPortalUserFromRequest(req);
     if (existingUser) {
@@ -226,7 +450,7 @@ export function registerAuthRoutes(app: Express) {
         req,
         res,
         existingUser,
-        { inviteToken: rawToken, tenantSlug: String(invite.tenant_slug || "") },
+        { inviteToken: rawToken, tenantSlug: routing.tenantSlug },
       );
 
       if (accepted.applied) {
@@ -383,6 +607,12 @@ export function registerAuthRoutes(app: Express) {
         return;
       }
 
+      const inviteContextEligibility = await evaluateInviteContextEligibility(req);
+      if (inviteContextEligibility.hasContext && inviteContextEligibility.blockedReason) {
+        res.status(403).json({ error: "Invitation could not be accepted for this account." });
+        return;
+      }
+
       const portalUser = await resolvePortalUserFromAuthUser(authData.user);
 
       if (!portalUser) {
@@ -399,7 +629,13 @@ export function registerAuthRoutes(app: Express) {
 
       const hadInviteContext = Boolean(readInviteContext(req));
 
-      const inviteAcceptance = await acceptInviteContextForClientSession(req, res, portalUser, undefined);
+      const inviteAcceptance = await acceptInviteContextForClientSession(
+        req,
+        res,
+        portalUser,
+        undefined,
+        { uid: authData.user.id, email: authData.user.email ?? portalUser.email },
+      );
 
       if (hadInviteContext && !inviteAcceptance.applied) {
         res.status(403).json({ error: "Invitation could not be accepted for this account." });
@@ -454,6 +690,12 @@ export function registerAuthRoutes(app: Express) {
         return;
       }
 
+      const inviteContextEligibility = await evaluateInviteContextEligibility(req);
+      if (inviteContextEligibility.hasContext && inviteContextEligibility.blockedReason) {
+        res.status(403).json({ error: "Invitation could not be accepted for this account." });
+        return;
+      }
+
       const portalUser = await resolvePortalUserFromAuthUser(authUser);
 
       if (!portalUser) {
@@ -470,7 +712,13 @@ export function registerAuthRoutes(app: Express) {
 
       const hadInviteContext = Boolean(readInviteContext(req));
 
-      const inviteAcceptance = await acceptInviteContextForClientSession(req, res, portalUser, undefined);
+      const inviteAcceptance = await acceptInviteContextForClientSession(
+        req,
+        res,
+        portalUser,
+        undefined,
+        { uid: authUser.id, email: authUser.email ?? portalUser.email },
+      );
 
       if (hadInviteContext && !inviteAcceptance.applied) {
         res.status(403).json({ error: "Invitation could not be accepted for this account." });
